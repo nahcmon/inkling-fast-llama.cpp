@@ -905,6 +905,11 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
                     lru = jt;
                 }
             }
+            // graphs used in the last second are part of the current step pattern (a split graph runs one CUDA graph
+            // per piece): evicting them recaptures every piece on every token (Qwen4 Quality 56.7 -> 30.7 tok/s)
+            if (time_now - lru->second->last_used_time < 1'000'000) {
+                break;
+            }
             cuda_graphs.erase(lru);
         }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
