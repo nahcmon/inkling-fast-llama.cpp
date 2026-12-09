@@ -392,7 +392,19 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+// GGML_CUDA_EXACT_PART=moe|trunk limits GGML_CUDA_EXACT to the expert matmuls or to all the others (diagnostics)
+extern bool ggml_cuda_exact_in_id;
+static bool ggml_cuda_exact_for(const bool moe) {
+    if (!ggml_cuda_exact()) {
+        return false;
+    }
+    static const char * part = getenv("GGML_CUDA_EXACT_PART");
+    return part == nullptr || (part[0] == 'm') == (moe || ggml_cuda_exact_in_id);
+}
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+    if (ggml_cuda_exact_for(n_experts > 0)) {
+        return false;
+    }
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS

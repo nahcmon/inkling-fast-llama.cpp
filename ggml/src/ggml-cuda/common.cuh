@@ -1,5 +1,13 @@
 #pragma once
 
+// GGML_CUDA_EXACT=1: no integer-activation kernels (MMQ / MMVQ / few-row MMQ); every matmul dequantizes the weights and
+// runs a float GEMM. Slow; for reference logits only (set GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 with it).
+#include <cstdlib>
+static inline bool ggml_cuda_exact() {
+    static const bool exact = getenv("GGML_CUDA_EXACT") != nullptr;
+    return exact;
+}
+
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"

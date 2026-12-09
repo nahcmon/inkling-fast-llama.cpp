@@ -317,7 +317,19 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
+// GGML_CUDA_EXACT_PART=moe|trunk limits GGML_CUDA_EXACT to the expert matmuls or to all the others (diagnostics)
+extern bool ggml_cuda_exact_in_id;
+static bool ggml_cuda_exact_for(const bool moe) {
+    if (!ggml_cuda_exact()) {
+        return false;
+    }
+    static const char * part = getenv("GGML_CUDA_EXACT_PART");
+    return part == nullptr || (part[0] == 'm') == (moe || ggml_cuda_exact_in_id);
+}
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+    if (ggml_cuda_exact_for(false)) {
+        return false;
+    }
     if (!ggml_is_quantized(type)) {
         return false;
     }

@@ -2695,6 +2695,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
+bool ggml_cuda_exact_in_id = false; // inside the per-expert fallback of ggml_cuda_mul_mat_id
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -2861,7 +2863,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.op_params[2] = dst->op_params[2];
         dst_slice.op_params[3] = dst->op_params[3];
 
+        ggml_cuda_exact_in_id = true;
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        ggml_cuda_exact_in_id = false;
         CUDA_CHECK(cudaGetLastError());
 
         src1_data_cur += src1_slice.nb[2];

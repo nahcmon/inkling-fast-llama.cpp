@@ -471,6 +471,20 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     LOG_INF("%s: tokenizing the input ..\n", __func__);
 
     std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true);
+    // LLAMA_PPL_TOKENS_FROM=<logits file>: evaluate the tokens of an existing --kl-divergence-base file instead of -f,
+    // so that a new reference covers exactly the same chunks
+    if (const char * from = getenv("LLAMA_PPL_TOKENS_FROM"); from != nullptr && *from != '\0') {
+        std::ifstream in(from, std::ios::binary);
+        char magic[8];
+        int32_t h[3] = {0, 0, 0}; // n_ctx, n_vocab, n_chunk
+        if (!in.read(magic, 8) || memcmp(magic, "_logits_", 8) != 0 || !in.read((char *) h, sizeof(h)) || h[0] != n_ctx || h[2] <= 0) {
+            LOG_ERR("%s: cannot take the tokens from %s\n", __func__, from);
+            return {};
+        }
+        tokens.resize(size_t(h[0])*h[2]);
+        in.read((char *) tokens.data(), tokens.size()*sizeof(tokens[0]));
+        LOG_INF("%s: %zu tokens taken from %s\n", __func__, tokens.size(), from);
+    }
 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
