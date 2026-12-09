@@ -179,6 +179,11 @@ prompt processing; decode is the first reply and a follow-up at about 9k tokens)
 | Uncensored-fast | 855 / 1001 / 1842 | 82.5 / 73.5 |
 | fast-9.3-tuned (previous, same run) | 843 / 973 / 1805 | 82.1 / 73.4 |
 
+Same launcher defaults with the benchmark used for the Qwen4 fork (engine_ab.py: 3 x 384-token answers at temperature
+0.6, then a 7.4k and a 32.5k-token prompt), mean of 2 runs, Dec 2026 build with the short-row MoE mat-vec kernel
+(`GGML_CUDA_MMVQ_LANES=0` turns it off; llama-bench tg128 89.3 -> 91.6 tok/s, perplexity identical):
+decode 88.3 tok/s, prefill 1,897 tok/s (7.4k) / 1,799 tok/s (32.5k), decode after the 32.5k prompt 56.5 tok/s, VRAM 11.8 GB.
+
 The Fast (64k) and Long (256k) modes were removed; `-Ctx 65536` still gives a smaller context. The server uses the
 `inkling-2-mini` API alias. Other options include `-Parallel`, `-NoVision`, `-Foreground`, `-Port`, `-LocalOnly`,
 `-CacheRam`, and `-Engine`.
