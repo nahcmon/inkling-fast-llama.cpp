@@ -33,6 +33,11 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
+static bool ggml_cuda_mmvq_lanes_enabled() {
+    const char * e = getenv("GGML_CUDA_MMVQ_LANES");
+    return e == nullptr || atoi(e) != 0;
+}
+
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
@@ -878,6 +883,170 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+// Short rows (MoE expert matrices, K = 256..2048), one token: the generic kernel leaves most threads of a block
+// without a K block (e.g. IQ2_XS with K = 512: 16 of 128 threads work). Here a row gets only `tpr` threads
+// (a power of two that covers its K blocks once or twice), so a warp computes 32/tpr rows at once and every
+// thread has work. Partial sums are reduced with shuffles inside each tpr-lane group. GGML_CUDA_MMVQ_LANES=0 disables.
+template <ggml_type type, bool has_fusion, int tpr>
+__launch_bounds__(4*32, 1)
+static __global__ void mul_mat_vec_q_lanes(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int lanes_per_block = qi/vdr;            // threads that share one K block
+    static_assert(tpr % lanes_per_block == 0 && tpr <= 32, "tpr");
+    constexpr int rows_per_warp  = 32/tpr;
+    constexpr int rows_per_block = 4*rows_per_warp;
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int lane = threadIdx.x % tpr;
+    const uint32_t row = rows_per_block*blockIdx.x + rows_per_warp*threadIdx.y + threadIdx.x / tpr;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+    const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+    uint32_t stride_col_dst_eff = stride_col_dst;
+    if (shared_expert) {
+        vx = fusion.shared_up;
+        dst = fusion.shared_dst;
+        stride_col_dst_eff = fusion.shared_stride_col_dst;
+    }
+    GGML_UNUSED(stride_col_dst_eff);
+
+    ggml_cuda_pdl_sync();
+    const uint32_t channel_x  = shared_expert ? 0 : ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y  = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+    const uint32_t sample_dst = blockIdx.z;
+    const uint32_t sample_x   = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y   = sample_dst;
+
+    const bool row_ok = row < nrows_x;
+    const uint32_t row_c = row_ok ? row : nrows_x - 1;   // keep every lane in the shuffles below
+
+    bool use_gate = false;
+    [[maybe_unused]] const void * vgate = nullptr;
+    if constexpr (has_fusion) {
+        use_gate = fusion.gate != nullptr;
+        vgate    = shared_expert ? fusion.shared_gate : fusion.gate;
+    }
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row_c*stride_row_x;
+
+    float tmp = 0.0f;
+    [[maybe_unused]] float tmp_gate = 0.0f;
+    const int kqs = vdr * (lane % lanes_per_block);
+    for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += tpr / lanes_per_block) {
+        const int kby = kbx * (qk/QK8_1);
+        tmp += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+        if constexpr (has_fusion) {
+            if (use_gate) {
+                tmp_gate += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + kbx, kqs);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int off = tpr/2; off > 0; off >>= 1) {
+        tmp += __shfl_xor_sync(0xffffffff, tmp, off, 32);
+        if constexpr (has_fusion) {
+            tmp_gate += __shfl_xor_sync(0xffffffff, tmp_gate, off, 32);
+        }
+    }
+
+    if (lane != 0 || !row_ok) {
+        return;
+    }
+    dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row;
+
+    float result = tmp;
+    if constexpr (has_fusion) {
+        const uint32_t channel_bias = ids ? channel_x : channel_dst;
+        if (fusion.x_bias) {
+            result += ((const float *) fusion.x_bias)[sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row];
+        }
+        if (use_gate) {
+            float gate_value = tmp_gate;
+            if (fusion.gate_bias) {
+                gate_value += ((const float *) fusion.gate_bias)[sample_dst*stride_sample_dst + channel_bias*stride_channel_dst + row];
+            }
+            switch (fusion.glu_op) {
+                case GGML_GLU_OP_SWIGLU:
+                    result *= ggml_cuda_op_silu_single(gate_value);
+                    break;
+                case GGML_GLU_OP_GEGLU:
+                    result *= ggml_cuda_op_gelu_single(gate_value);
+                    break;
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                    break;
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, fusion.glu_limit);
+                    break;
+                default:
+                    result = result * gate_value;
+                    break;
+            }
+        }
+    }
+    dst[0] = result;
+}
+
+// types the lanes kernel is built for (the ones short-row MoE models use)
+static constexpr __host__ __device__ bool mmvq_lanes_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+template <ggml_type type, int tpr>
+static void mul_mat_vec_q_lanes_launch(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint3 sample_ratio, const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int nchannels_dst, const int nsamples_dst, cudaStream_t stream) {
+    constexpr int rows_per_block = 4*(32/tpr);
+    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst + (fusion.shared_up != nullptr), nsamples_dst);
+    const dim3 block_dims(32, 4, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
+    if (has_fusion) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lanes<type, true, tpr>, launch_params, vx, vy, ids, fusion, dst,
+            ncols_x, nrows_x, nchannels_y, stride_row_x, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y,
+            stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lanes<type, false, tpr>, launch_params, vx, vy, ids, fusion, dst,
+            ncols_x, nrows_x, nchannels_y, stride_row_x, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y,
+            stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    }
+}
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -1243,6 +1412,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
             };
+
+            // short rows: a few threads per row, several rows per warp (mul_mat_vec_q_lanes)
+            if constexpr (mmvq_lanes_type(type) && (qi/vdr) <= 16) {
+                static const bool lanes_on = ggml_cuda_mmvq_lanes_enabled();
+                const int need = blocks_per_row_x * (qi/vdr);   // threads that cover a row's K blocks once
+                const bool lanes_fusion_ok = fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
+                if (lanes_on && lanes_fusion_ok && table_id == MMVQ_PARAMETERS_GENERIC && need <= 64) {
+                    const auto go = [&](auto tpr_tag) {
+                        constexpr int c_tpr = decltype(tpr_tag)::value;
+                        mul_mat_vec_q_lanes_launch<type, c_tpr>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd,
+                            stride_row_x, stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, stream);
+                    };
+                    bool done = false;
+                    if constexpr ((qi/vdr) <= 8) {
+                        if (need <= 8) {
+                            go(std::integral_constant<int, 8>{});
+                            done = true;
+                        }
+                    }
+                    if (done) {
+                    } else if (need <= 16) {
+                        go(std::integral_constant<int, 16>{});
+                    } else {
+                        go(std::integral_constant<int, 32>{});
+                    }
+                    return;
+                }
+            }
 
             if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
