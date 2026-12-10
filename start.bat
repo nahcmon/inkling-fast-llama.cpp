@@ -34,8 +34,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0inkling-fast\%OTHER%" 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0inkling-fast\%RUN%" %MODE% -Open %*
 if errorlevel 1 goto fail
 echo.
-echo The server runs in the background. Press a key to stop it, or close this window to leave it
-echo running (stop.bat stops it later).
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0inkling-fast\stop-with-window.ps1" -Stop "%~dp0inkling-fast\%STOP%"
+echo The server runs in the background. Press a key or close this window to stop it.
 pause >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0inkling-fast\%STOP%"
 ping -n 4 127.0.0.1 >nul

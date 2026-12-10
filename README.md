@@ -241,7 +241,7 @@ cmake --build build-cuda --target llama-server llama-perplexity llama-bench
 model files next to them in `inkling-fast\` (or in a folder named with `-ModelDir`):
 
 ~~~powershell
-.\start.bat                                        # one click: preset menu, web UI, a key press stops the server
+.\start.bat                                        # one click: preset menu, web UI; a key press or closing the window stops the server
 .\inkling-fast\run-inkling.ps1                     # Fast
 .\inkling-fast\run-inkling-native.ps1              # Lossless
 .\inkling-fast\run-inkling-native.ps1 -Mode Exact  # Exact
