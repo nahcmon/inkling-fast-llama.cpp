@@ -19,8 +19,8 @@ on one 12 GB NVIDIA GPU in three presets, all with image input:
 2. Clone this repository and double-click **`start.bat`**.
 
 The first run builds the engine (10-30 minutes). Every run asks which preset to use, offers to download the files
-that preset is missing from Hugging Face, starts the server and opens the web UI. A key press in that window stops
-the server; `stop.bat` does the same later.
+that preset is missing from Hugging Face, starts the server and opens the web UI. A key press in that window, or closing
+it, stops the server; `stop.bat` stops one started with the launcher scripts.
 
 ## The Fast preset
 
