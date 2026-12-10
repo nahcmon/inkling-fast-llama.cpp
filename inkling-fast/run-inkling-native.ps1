@@ -1,19 +1,21 @@
 # Inkling-2-Mini with its ORIGINAL weights (experts as released: NVFP4 / FP8, nothing re-quantized) on one 12 GB NVIDIA GPU.
 # The 15 GB of experts stay in page-locked RAM; the GPU keeps the most used ones in a VRAM cache and fetches the rest
 # over PCIe when a token needs them. Slower than the 9 GB "fast" quant (run-inkling.ps1, ~80 tok/s), but as close to the
-# original model as this card allows. Text only, one chat at a time. Needs ~17 GB of free RAM.
+# original model as this card allows. Text and images, one chat at a time. Needs ~17 GB of free RAM.
 # Model files: https://huggingface.co/nahcmon/Inkling-2-Mini-native-GGUF (next to this script, or -ModelDir <folder>).
 #
 #   .\run-inkling-native.ps1                 # Lossless: original experts, Q8 trunk, q8 KV, 64k: ~43 tok/s, prompts ~1,050 tok/s, top-1 98.3 %
 #   .\run-inkling-native.ps1 -Mode Exact     # BF16 trunk, F16 KV, 15-bit activations, strict F32 math: ~31 tok/s, prompts ~850 tok/s, top-1 99.0 %
 #                                             (99 % is the model's numerical noise floor: two exact runs with different batch sizes agree 99.15 %)
 #   .\run-inkling-native.ps1 -Ctx 32768      # smaller context = more VRAM for the expert cache = faster
+#   .\run-inkling-native.ps1 -NoVision     # text only: needs no mmproj file and gives its 400 MiB of VRAM to the expert cache (~2 tok/s faster)
 #   .\run-inkling-native.ps1 -Foreground     # run in this window (Ctrl+C to stop)
 # Stop it with .\stop-inkling-native.ps1
 param(
     [ValidateSet('Lossless', 'Exact')][string]$Mode = 'Lossless',
     [int]$Ctx = 65536,
     [int]$CacheMiB = 0,      # VRAM for the expert cache; 0 = the tested value for the mode at 64k
+    [switch]$NoVision,       # text only (the vision file is then not needed)
     [switch]$Foreground,
     [int]$Port = 8080,
     [switch]$LocalOnly,
@@ -49,6 +51,12 @@ if ($Mode -eq 'Exact') {
 $cache = [int][Math]::Max(600, $cache + (65536 - $Ctx) * $kvMiBPerToken)
 if ($CacheMiB -gt 0) { $cache = $CacheMiB }
 if (-not (Test-Path $model)) { Write-Host "Model not found: $model" -ForegroundColor Red; exit 1 }
+# images: the vision tower runs on the GPU and takes 400 MiB that the expert cache would otherwise get
+$mmproj = Join-Path $ModelDir "mmproj-Inkling-2-Mini-Q8_0.gguf"
+if (-not $NoVision) {
+    if (-not (Test-Path $mmproj)) { Write-Host "Vision file not found: $mmproj  (download it, or start with -NoVision for text only)" -ForegroundColor Red; exit 1 }
+    if ($CacheMiB -le 0) { $cache = [int][Math]::Max(600, $cache - 400) }
+}
 
 $args2 = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', '1',
            '-ot', '_exps\.weight=CUDA_Host', '--moe-cache-mib', "$cache", '--moe-cache-cpu-share', '0',
@@ -57,12 +65,14 @@ $args2 = @('-m', $model, '-c', "$Ctx", '--jinja', '-ngl', '99', '--fit', 'off', 
            '--temp', '1.0', '--top-p', '1.0', '--top-k', '0', '--min-p', '0.0',
            '--host', $(if ($LocalOnly) { '127.0.0.1' } else { '0.0.0.0' }), '--port', "$Port")
 
+if (-not $NoVision) { $args2 += @('--mmproj', $mmproj) }
+
 if ($Foreground) { & $exe @args2; exit $LASTEXITCODE }
 
 $p = Start-Process -FilePath $exe -ArgumentList $args2 -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $logFile -RedirectStandardError "$logFile.err"
 $p.Id | Set-Content $pidFile
-Write-Host "Starting Inkling-2-Mini native ($Mode, $Ctx context, expert cache $cache MiB, PID $($p.Id))..." -NoNewline
+Write-Host "Starting Inkling-2-Mini native ($Mode, $Ctx context, expert cache $cache MiB, images $(if ($NoVision) { 'off' } else { 'on' }), PID $($p.Id))..." -NoNewline
 while ($true) {
     if ($p.HasExited) { Write-Host " FAILED. See $logFile.err" -ForegroundColor Red; Remove-Item $pidFile -Force; exit 1 }
     try { if ((Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2).status -eq 'ok') { break } } catch {}

@@ -15,8 +15,8 @@ requests the original refuses; you are responsible for how you use it. Speeds ar
 Inkling-2-Mini is released with its experts already in 4-bit NVFP4 (layers 0-19) and FP8 (layers 20-23). The files in
 [nahcmon/Inkling-2-Mini-native-GGUF](https://huggingface.co/nahcmon/Inkling-2-Mini-native-GGUF) keep them as released
 (no second quantization). The 15 GB of experts stay in page-locked RAM, the GPU caches the most used ones and fetches
-the rest over PCIe. Text only, one chat, 32 GB RAM. `run-inkling-native.ps1 [-Mode Exact]`, 64k context,
-RTX 3080 Ti:
+the rest over PCIe. Text and images, one chat, 32 GB RAM. `run-inkling-native.ps1 [-Mode Exact]`, 64k context,
+RTX 3080 Ti (speeds measured text only, `-NoVision`):
 
 | | Lossless (`native-q8`: trunk Q8_0, q8_0 KV) | Exact (`native-mix`: trunk BF16, F16 KV) |
 |---|---:|---:|
@@ -26,6 +26,11 @@ RTX 3080 Ti:
 | decode, short prompt / after a long prompt | 43.5 / 40.7 tok/s (5.7k) | 31.6 / 30.1 tok/s (29k) |
 | prefill, 5.7k / 29k tokens | 1,076 tok/s (5.7k) | 833 / 889 tok/s |
 | VRAM | 11.3 GB | 11.2 GB |
+| with image input (default): decode, short / after 8.9k / after 35.6k | 40-44 / 38.5 / 35.9 tok/s | 28-31 / 27.6 / 26.7 tok/s |
+| with image input: prefill, 8.9k / 35.6k tokens | 1,084 / 1,128 tok/s | 845 / 892 tok/s |
+
+Image input is on by default in both modes (`mmproj-Inkling-2-Mini-Q8_0.gguf` next to the model). The vision tower
+takes 400 MiB of VRAM from the expert cache; `-NoVision` gives it back and needs no vision file.
 
 Reference: every non-expert tensor BF16, float matmuls for the experts (`GGML_CUDA_EXACT=1`), IEEE F32 cuBLAS
 (`GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 GGML_CUDA_CUBLAS_PEDANTIC=1`), 512-token batches, 40 chunks = 10,200 scored tokens

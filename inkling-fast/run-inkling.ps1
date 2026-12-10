@@ -71,7 +71,11 @@ $common = @('--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', "$Paral
             '--image-max-tokens', "$ImageTokens")
 
 if ($Parallel -gt 1) { $common += '-kvu' }   # one shared global KV cache for all chats
-if (-not $NoVision) { $common += @('--mmproj', (Join-Path $ModelDir "mmproj-Inkling-2-Mini-Q8_0.gguf")) }
+if (-not $NoVision) {
+    $mmproj = Join-Path $ModelDir "mmproj-Inkling-2-Mini-Q8_0.gguf"
+    if (-not (Test-Path $mmproj)) { Write-Host "Vision file not found: $mmproj  (download it, or start with -NoVision for text only)" -ForegroundColor Red; exit 1 }
+    $common += @('--mmproj', $mmproj)
+}
 $args2 = @('-m', $model, '-c', "$Ctx", '-ub', '512', '-t', '2', '-ctk', 'q4_0', '-ctv', 'q4_0', '-bs') + $common
 
 if ($Foreground) { & $exe @args2; exit $LASTEXITCODE }
