@@ -10,6 +10,56 @@ Current file: `Inkling-2-Mini-Uncensored-fast.gguf` (9.24 GB), a quant of
 recipe: mean KLD 0.0376 vs its Q8 reference (kld.py), same speed as the previous `fast-9.3-tuned`. It answers many
 requests the original refuses; you are responsible for how you use it. Speeds are in [Run](#run) below.
 
+## Native weights: the original experts on 12 GB (Lossless and Exact modes)
+
+Inkling-2-Mini is released with its experts already in 4-bit NVFP4 (layers 0-19) and FP8 (layers 20-23). The files in
+[nahcmon/Inkling-2-Mini-native-GGUF](https://huggingface.co/nahcmon/Inkling-2-Mini-native-GGUF) keep them as released
+(no second quantization). The 15 GB of experts stay in page-locked RAM, the GPU caches the most used ones and fetches
+the rest over PCIe. Text only, one chat, 32 GB RAM. `run-inkling-native.ps1 [-Mode Exact]`, 64k context,
+RTX 3080 Ti:
+
+| | Lossless (`native-q8`: trunk Q8_0, q8_0 KV) | Exact (`native-mix`: trunk BF16, F16 KV) |
+|---|---:|---:|
+| top-1 agreement with the float reference, decode | 98.34 % | 98.96 % |
+| top-1 agreement, prompt batches of 512 / 256 tokens | 98.15 % | 98.98 % / 99.11 % |
+| mean KLD, prompt batches | 0.0030 | 0.0009 |
+| decode, short prompt / after a long prompt | 43.5 / 40.7 tok/s (5.7k) | 31.6 / 30.1 tok/s (29k) |
+| prefill, 5.7k / 29k tokens | 1,076 tok/s (5.7k) | 833 / 889 tok/s |
+| VRAM | 11.3 GB | 11.2 GB |
+
+Reference: every non-expert tensor BF16, float matmuls for the experts (`GGML_CUDA_EXACT=1`), IEEE F32 cuBLAS
+(`GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 GGML_CUDA_CUBLAS_PEDANTIC=1`), 512-token batches, 40 chunks = 10,200 scored tokens
+(`llama-perplexity --kl-divergence-base`, compared with `quant/cmp_logits.py`). **99.15 % is the ceiling:** the same
+exact configuration with 256-token batches agrees with the reference on 99.15 % of the top-1 tokens (KLD 0.0010),
+because a different batch size changes the order of float additions and the three passes through the core layers
+amplify it. Exact mode is inside that noise.
+
+How:
+
+- **Expert cache with looped layers sharing their slots** (`src/llama-moe-cache.cpp`): the three visits of a core
+  layer use one set of cached experts. `LLAMA_MOE_CACHE_NO_ALIAS=1` is the old behaviour,
+  `LLAMA_MOE_CACHE_STATS_EVERY=N` logs hit rates.
+- **Page-locked experts** (`-ot "_exps\.weight=CUDA_Host"`): uploads at the full PCIe 4.0 rate (24 GiB/s), host cost
+  per layer visit 215 to 15 microseconds. Lossless 34 to 43.5 tok/s.
+- **Two 8-bit activation planes** (`GGML_CUDA_FLOAT_ACT=2`; `mmvq.cu` for decode, `mmq.cuh` + `quantize.cu` for
+  prefill): the integer kernels for NVFP4 / Q8_0 weights round activations to 8 bits (top-1 98.6 %). A second plane
+  holds the rounding error of the first at 1/200 of its scale and the kernel adds a second integer dot product:
+  about 15 bits of activation precision. Against float kernels (`GGML_CUDA_FLOAT_ACT=1`): decode 18 to 32 tok/s,
+  prefill 600 to 833-889 tok/s, same KLD.
+- **Strict F32 matmuls for the trunk** (`GGML_CUDA_CUBLAS_PEDANTIC=1`): cuBLAS "F32" is TF32 on tensor cores unless
+  told otherwise. KLD 0.0013 to 0.0009, 5 % slower prefill.
+- **`-ub 2048`:** each prompt batch uploads most of a layer's experts once (about 0.8 s per batch in total), so large
+  batches are faster: 415 / 613 / 881 tok/s at 512 / 1024 / 2048.
+
+Decode limit: a layer visit costs about 0.31 ms plus 0.19 ms per missing expert (a 4.6 MiB upload at link speed), and
+a token makes 48 visits with 8 experts each. A cache of 2.6 / 5.6 / 8.5 GB gives 75 / 90 / 96 % hits and 29 / 44 / 54 tok/s.
+Exact has 3.4 GB for the cache at 64k (BF16 trunk 2.2 GB, F16 KV 2.5 GB, compute 1.8 GB), so 60 tok/s is out of reach
+on 12 GB at this precision. `-Ctx 32768` gives Exact 37 tok/s.
+
+Converting yourself: `INKLING2_NVFP4_NATIVE=1 python convert_hf_to_gguf.py <Inkling-2-Mini folder> --outtype q8_0`
+writes the Lossless file with the experts as released. The Exact file is the same file with the non-expert tensors
+taken from an `--outtype bf16` conversion.
+
 ## Previous release: 128k context, vision, 8 requests at once
 
 `Inkling-2-Mini-fast-small.gguf` (9.5 GB, since replaced by 9.3-tuned) + `mmproj-Inkling-2-Mini-Q8_0.gguf`, 128k

@@ -2,6 +2,8 @@
 > **This fork: Inkling-2-Mini on a 12 GB GPU.** Branch `inkling-fast2` runs Inkling-2-Mini fully on an RTX 3080 Ti
 > with 128k context, image input and 8 requests at once: ~80 tok/s for one chat, ~196 tok/s total for 8. See [inkling-fast/README.md](inkling-fast/README.md);
 > model files: [nahcmon/Inkling-2-Mini-Uncensored-fast-GGUF](https://huggingface.co/nahcmon/Inkling-2-Mini-Uncensored-fast-GGUF).
+> New: the original, not re-quantized experts on the same card (99 % top-1 agreement with float math, 31-43 tok/s, 64k):
+> [nahcmon/Inkling-2-Mini-native-GGUF](https://huggingface.co/nahcmon/Inkling-2-Mini-native-GGUF).
 
 # llama.cpp
 
