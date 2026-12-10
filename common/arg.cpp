@@ -236,6 +236,10 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        // pinned host memory of a GPU (e.g. CUDA_Host): host-resident experts upload to the MoE cache ~2.5x faster than from mmap
+        if (auto * host_buft = ggml_backend_dev_host_buffer_type(dev)) {
+            buft_list[ggml_backend_buft_name(host_buft)] = host_buft;
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {

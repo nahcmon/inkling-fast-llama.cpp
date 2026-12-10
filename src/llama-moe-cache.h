@@ -17,6 +17,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
+    ggml_tensor * router_in = nullptr; // input of the router, used to predict the experts of the next layer (prefetch)
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -59,6 +60,10 @@ public:
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+
+    // for large batches: upload size bytes of the host experts w at offset to dst through the pinned staging ring
+    // (parallel memcpy overlapping the copies), returns false if the backend has no staging ring (then upload them yourself)
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

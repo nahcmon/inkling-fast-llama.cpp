@@ -3293,6 +3293,26 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    // pinned staging ring of the MoE cache if there is one (parallel memcpy, overlapped copies), else a pageable copy
+    // LLAMA_MOE_UPLOAD_PROF=1: host time per GiB uploaded for large batches, printed every 16 GiB
+    static const bool up_prof = getenv("LLAMA_MOE_UPLOAD_PROF") != nullptr;
+    static int64_t up_us = 0;
+    static size_t  up_bytes = 0, up_next = (size_t) 16 << 30;
+    auto upload = [&](size_t offset, size_t size) {
+        const int64_t t0 = up_prof ? ggml_time_us() : 0;
+        if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(backend, src, dst, offset, size))) {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        }
+        if (up_prof) {
+            up_us += ggml_time_us() - t0;
+            up_bytes += size;
+            if (up_bytes >= up_next) {
+                up_next += (size_t) 16 << 30;
+                LLAMA_LOG_INFO("moe upload: %.1f GiB in %.2f s host time = %.2f GB/s\n", up_bytes/1073741824.0, up_us/1e6, up_bytes/1e3/up_us);
+            }
+        }
+    };
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3313,7 +3333,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                upload(next*expert_size, (e - next)*expert_size);
             }
             e   += n;
             next = e;
@@ -3324,7 +3344,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            upload(offset, size);
         }
 
         first = last + 1;
