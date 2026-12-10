@@ -1733,6 +1733,11 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         return;
     }
 
+    // LLAMA_PPL_MAX_CHUNKS=N: compare only the first N chunks of the base file
+    if (const char * env = getenv("LLAMA_PPL_MAX_CHUNKS")) {
+        n_chunk = std::max(1, std::min(n_chunk, atoi(env)));
+    }
+
     const int n_batch = params.n_batch;
     const int num_batches = (static_cast<int>(n_ctx) + n_batch - 1) / n_batch;
     // Calculate n_seq based on the logits file's n_ctx, but cap it at what the context supports

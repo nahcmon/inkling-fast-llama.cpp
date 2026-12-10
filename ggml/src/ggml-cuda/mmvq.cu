@@ -38,6 +38,45 @@ static bool ggml_cuda_mmvq_lanes_enabled() {
     return e == nullptr || atoi(e) != 0;
 }
 
+static __device__ __forceinline__ float vec_dot_q8_0_f32(
+    const void * __restrict__ vbq, const float * __restrict__ yf, const int64_t kbx, const int iqs) {
+
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
+    float s = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4*VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        s += float(bq8_0->qs[4*iqs + i]) * yf[4*iqs + i];
+    }
+    return __half2float(bq8_0->d) * s;
+}
+
+// the dot product with the quantized activations yb, or with the float activations if the kernel got them
+// (the float buffer has the layout of the Q8_1 buffer vy_base, see ggml_cuda_mm_fusion_args_device::y_f32)
+template <ggml_type type>
+static __device__ __forceinline__ float vec_dot_q_or_f(
+    const vec_dot_q_cuda_t vec_dot_q_cuda, const void * __restrict__ vx, const block_q8_1 * __restrict__ yb,
+    const void * vy_base, const float * yf_base, const int64_t kbx, const int kqs) {
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        if (yf_base) {
+            return vec_dot_nvfp4_f32(vx, yf_base + (yb - (const block_q8_1 *) vy_base)*QK8_1, kbx, kqs);
+        }
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        if (yf_base) {
+            return vec_dot_q8_0_f32(vx, yf_base + (yb - (const block_q8_1 *) vy_base)*QK8_1, kbx, kqs);
+        }
+    }
+    return vec_dot_q_cuda(vx, yb, kbx, kqs);
+}
+
+static __global__ void pad_rows_f32(
+    const float * GGML_CUDA_RESTRICT x, float * GGML_CUDA_RESTRICT y, const int ne10, const int64_t stride_row, const int64_t ne10_padded) {
+    const int     i   = blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (i < ne10) {
+        y[row*ne10_padded + i] = x[row*stride_row + i];
+    }
+}
+
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return vec_dot_q1_0_q8_1;
@@ -793,12 +832,12 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                tmp[j][i] += vec_dot_q_or_f<type>(vec_dot_q_cuda,
+                    vx, &y[j*stride_col_y + kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        tmp_gate[j][i] += vec_dot_q_or_f<type>(vec_dot_q_cuda,
+                            vgate, &y[j*stride_col_y + kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
                     }
                 }
             }
@@ -959,10 +998,10 @@ static __global__ void mul_mat_vec_q_lanes(
     const int kqs = vdr * (lane % lanes_per_block);
     for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += tpr / lanes_per_block) {
         const int kby = kbx * (qk/QK8_1);
-        tmp += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+        tmp += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, kbx_offset + kbx, kqs);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + kbx, kqs);
+                tmp_gate += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, kbx_offset + kbx, kqs);
             }
         }
     }
@@ -1142,10 +1181,10 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            tmp[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    tmp_gate[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
                 }
             }
         }
@@ -1777,6 +1816,21 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    }
+
+    // float activations for NVFP4 and Q8_0 weights: a padded F32 copy in the layout of the Q8_1 buffer
+    ggml_cuda_pool_alloc<float> src1_f32(ctx.pool());
+    if (ggml_cuda_float_act() && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0)) {
+        const int64_t f11 = src1->nb[1] / ts_src1;
+        const int64_t f12 = src1->nb[2] / ts_src1;
+        const int64_t f13 = src1->nb[3] / ts_src1;
+        if (f12 == ne11*f11 && f13 == ne12*f12) {
+            const int64_t nrows = ne13*ne12*ne11;
+            src1_f32.alloc(nrows*ne10_padded);
+            const dim3 block_nums((ne10 + 255)/256, nrows, 1);
+            pad_rows_f32<<<block_nums, 256, 0, stream>>>(src1_d, src1_f32.get(), ne10, f11, ne10_padded);
+            fusion_local.y_f32 = src1_f32.get();
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

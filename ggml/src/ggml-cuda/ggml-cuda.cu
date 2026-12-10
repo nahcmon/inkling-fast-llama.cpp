@@ -2024,8 +2024,10 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     size_t nbd2 = dst->nb[2];
     size_t nbd3 = dst->nb[3];
 
+    // GGML_CUDA_CUBLAS_PEDANTIC=1: IEEE F32 GEMMs for every F32 compute type (no TF32 tensor-core rounding), for reference logits
+    static const bool env_pedantic = [] { const char * e = getenv("GGML_CUDA_CUBLAS_PEDANTIC"); return e != nullptr && atoi(e) != 0; }();
     const bool f32_pedantic = compute_type == GGML_TYPE_F32 &&
-        src0->type == GGML_TYPE_F32 && ggml_prec(dst->op_params[0]) == GGML_PREC_F32_PEDANTIC;
+        ((src0->type == GGML_TYPE_F32 && ggml_prec(dst->op_params[0]) == GGML_PREC_F32_PEDANTIC) || env_pedantic);
 
     cublasComputeType_t cu_compute_type = traits::compute_type;
     cudaDataType_t cu_data_type = traits::data_type;

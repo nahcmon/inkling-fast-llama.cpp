@@ -360,6 +360,32 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     return sum;
 }
+// float activations: yf points at the QK_NVFP4 activations of the block
+static __device__ __forceinline__ float vec_dot_nvfp4_f32(
+                                        const void * __restrict__ vbq,
+                                        const float * __restrict__ yf,
+                                        const int64_t kbx,
+                                        const int32_t iqs) {
+
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+        const int32_t is = (iqs + 2*i) >> 1;
+        const float   * y = yf + QK_NVFP4_SUB*is;
+        const uint8_t * q = bq4->qs + (QK_NVFP4_SUB/2)*is;
+        float s = 0.0f;
+#pragma unroll
+        for (int b = 0; b < QK_NVFP4_SUB/2; ++b) {
+            s += float(kvalues_mxfp4[q[b] & 0x0F]) * y[b];
+            s += float(kvalues_mxfp4[q[b] >>   4]) * y[b + QK_NVFP4_SUB/2];
+        }
+        sum += ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * s;
+    }
+
+    return sum;
+}
+
 #define VDR_Q2_K_Q8_1_MMVQ 2
 #define VDR_Q2_K_Q8_1_MMQ  4
 
