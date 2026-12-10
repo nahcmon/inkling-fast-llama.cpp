@@ -3,6 +3,8 @@
 # device on your local network (phone, laptop, ...). Use -LocalOnly to keep it on this PC only.
 # Image input works in the web UI and the API (send images as image_url / base64 data URLs).
 # Stop it with .\stop-inkling.ps1
+# One click: start.bat in the repository root asks for a preset (this one is "Fast"), opens the web UI and
+# stops the server on a key press. Missing model files are listed and can be downloaded from the prompt.
 #
 #   .\run-inkling.ps1                  # whole model + vision in VRAM, 128k context, 8 chats/agents at once
 #   .\run-inkling.ps1 -Ctx 65536       # different context size (smaller = more VRAM left for other apps)
@@ -41,6 +43,7 @@ param(
     [int]$Parallel = 8,
     [switch]$NoVision,
     [switch]$LocalOnly,
+    [switch]$Open,           # open the web UI in the browser when the server is ready
     [string]$ModelDir = $PSScriptRoot,
     [string]$Engine = (Join-Path $PSScriptRoot "..\build-cuda\bin\llama-server.exe")
 )
@@ -51,7 +54,11 @@ $logFile = Join-Path $PSScriptRoot "inkling-server.log"
 
 if (Test-Path $pidFile) {
     $old = Get-Process -Id ([int](Get-Content $pidFile -Raw).Trim()) -ErrorAction SilentlyContinue
-    if ($old -and $old.Path -eq $exe) { Write-Host "Server already running (PID $($old.Id)). Run .\stop-inkling.ps1 first." -ForegroundColor Yellow; exit 1 }
+    if ($old -and $old.Path -eq $exe) {
+        Write-Host "Server already running (PID $($old.Id)). Run .\stop-inkling.ps1 first to change the settings." -ForegroundColor Yellow
+        if ($Open) { Start-Process "http://127.0.0.1:$Port"; exit 0 }
+        exit 1
+    }
 }
 if (($Mode -and $Mode -ne 'Standard') -or $Long) {
     Write-Host "Fast and Long modes were removed; starting the 128k model (use -Ctx for another context size)." -ForegroundColor Yellow
@@ -63,6 +70,10 @@ if (($Mode -and $Mode -ne 'Standard') -or $Long) {
 # Hadamard-rotated q4_0 KV cache; -bs samples on the GPU.
 Remove-Item Env:LLAMA_KV_TYPE_GLOBAL -ErrorAction SilentlyContinue
 $model = Join-Path $ModelDir "Inkling-2-Mini-Uncensored-fast.gguf"
+# missing files: list them, ask once, download (get-files.ps1)
+. (Join-Path $PSScriptRoot 'get-files.ps1')
+$need = @('Inkling-2-Mini-Uncensored-fast.gguf'); if (-not $NoVision) { $need += 'mmproj-Inkling-2-Mini-Q8_0.gguf' }
+if (-not (Get-MissingModelFiles $ModelDir $need)) { exit 1 }
 if (-not (Test-Path $model)) { Write-Host "Model not found: $model" -ForegroundColor Red; exit 1 }
 $common = @('--jinja', '-ngl', '99', '--fit', 'off', '-fa', 'on', '-np', "$Parallel", '--ctx-checkpoints', '2',
             '-lm', 'none', '--cache-ram', "$CacheRam", '--alias', 'inkling-2-mini',
@@ -97,3 +108,4 @@ if (-not $LocalOnly) {
     foreach ($a in $lan) { Write-Host "From other devices on your network: http://$($a.IPAddress):$Port   ($($a.InterfaceAlias))" -ForegroundColor Cyan }
 }
 Write-Host "Stop with: .\stop-inkling.ps1"
+if ($Open) { Start-Process "http://127.0.0.1:$Port" }

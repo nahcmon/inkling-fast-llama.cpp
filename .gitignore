@@ -153,3 +153,8 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+# one-click scripts of this fork (upstream ignores *.bat and /build*)
+!/start.bat
+!/stop.bat
+!/build.bat

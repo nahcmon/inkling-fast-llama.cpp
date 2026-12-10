@@ -11,6 +11,7 @@
 #   .\run-inkling-native.ps1 -NoVision     # text only: needs no mmproj file and gives its 400 MiB of VRAM to the expert cache (~2 tok/s faster)
 #   .\run-inkling-native.ps1 -Foreground     # run in this window (Ctrl+C to stop)
 # Stop it with .\stop-inkling-native.ps1
+# One click: start.bat in the repository root (presets Lossless and Exact). Missing files can be downloaded from the prompt.
 param(
     [ValidateSet('Lossless', 'Exact')][string]$Mode = 'Lossless',
     [int]$Ctx = 65536,
@@ -19,6 +20,7 @@ param(
     [switch]$Foreground,
     [int]$Port = 8080,
     [switch]$LocalOnly,
+    [switch]$Open,           # open the web UI in the browser when the server is ready
     [string]$ModelDir = $PSScriptRoot,
     [string]$Engine = (Join-Path $PSScriptRoot "..\build-cuda\bin\llama-server.exe")
 )
@@ -29,7 +31,11 @@ $logFile = Join-Path $PSScriptRoot "inkling-native.log"
 
 if (Test-Path $pidFile) {
     $old = Get-Process -Id ([int](Get-Content $pidFile -Raw).Trim()) -ErrorAction SilentlyContinue
-    if ($old -and $old.Path -eq $exe) { Write-Host "Server already running (PID $($old.Id)). Run .\stop-inkling-native.ps1 first." -ForegroundColor Yellow; exit 1 }
+    if ($old -and $old.Path -eq $exe) {
+        Write-Host "Server already running (PID $($old.Id)). Run .\stop-inkling-native.ps1 first to change the settings." -ForegroundColor Yellow
+        if ($Open) { Start-Process "http://127.0.0.1:$Port"; exit 0 }
+        exit 1
+    }
 }
 
 Remove-Item Env:GGML_CUDA_FLOAT_ACT, Env:GGML_CUDA_EXACT, Env:GGML_CUDA_EXACT_PART, Env:GGML_CUDA_CUBLAS_COMPUTE_TYPE, Env:GGML_CUDA_CUBLAS_PEDANTIC -ErrorAction SilentlyContinue
@@ -50,6 +56,10 @@ if ($Mode -eq 'Exact') {
 # the tested cache sizes are for 64k; a smaller context frees KV memory for more cached experts (and the other way round)
 $cache = [int][Math]::Max(600, $cache + (65536 - $Ctx) * $kvMiBPerToken)
 if ($CacheMiB -gt 0) { $cache = $CacheMiB }
+# missing files: list them, ask once, download (get-files.ps1)
+. (Join-Path $PSScriptRoot 'get-files.ps1')
+$need = @((Split-Path $model -Leaf)); if (-not $NoVision) { $need += 'mmproj-Inkling-2-Mini-Q8_0.gguf' }
+if (-not (Get-MissingModelFiles $ModelDir $need)) { exit 1 }
 if (-not (Test-Path $model)) { Write-Host "Model not found: $model" -ForegroundColor Red; exit 1 }
 # images: the vision tower runs on the GPU and takes 400 MiB that the expert cache would otherwise get
 $mmproj = Join-Path $ModelDir "mmproj-Inkling-2-Mini-Q8_0.gguf"
@@ -86,3 +96,4 @@ if (-not $LocalOnly) {
     foreach ($a in $lan) { Write-Host "From other devices on your network: http://$($a.IPAddress):$Port   ($($a.InterfaceAlias))  - no password, anyone on the network can use it" -ForegroundColor Cyan }
 }
 Write-Host "Stop with: .\stop-inkling-native.ps1"
+if ($Open) { Start-Process "http://127.0.0.1:$Port" }

@@ -15,7 +15,7 @@ import numpy as np
 from multiprocessing import Pool
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, r"C:\Users\spiel\Documents\AI\engines\llama.cpp-src\gguf-py")
+sys.path.insert(0, os.path.join(HERE, "..", "..", "gguf-py"))
 import gguf
 from gguf import GGUFReader
 
