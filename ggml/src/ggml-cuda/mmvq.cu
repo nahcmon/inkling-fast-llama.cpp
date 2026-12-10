@@ -55,7 +55,13 @@ static __device__ __forceinline__ float vec_dot_q8_0_f32(
 template <ggml_type type>
 static __device__ __forceinline__ float vec_dot_q_or_f(
     const vec_dot_q_cuda_t vec_dot_q_cuda, const void * __restrict__ vx, const block_q8_1 * __restrict__ yb,
-    const void * vy_base, const float * yf_base, const int64_t kbx, const int kqs) {
+    const void * vy_base, const float * yf_base, const void * y2_base, const int64_t kbx, const int kqs) {
+    if constexpr (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q8_0) {
+        if (y2_base) {
+            return vec_dot_q_cuda(vx, yb, kbx, kqs) +
+                   vec_dot_q_cuda(vx, (const block_q8_1 *) y2_base + (yb - (const block_q8_1 *) vy_base), kbx, kqs);
+        }
+    }
     if constexpr (type == GGML_TYPE_NVFP4) {
         if (yf_base) {
             return vec_dot_nvfp4_f32(vx, yf_base + (yb - (const block_q8_1 *) vy_base)*QK8_1, kbx, kqs);
@@ -74,6 +80,33 @@ static __global__ void pad_rows_f32(
     const int64_t row = blockIdx.y;
     if (i < ne10) {
         y[row*ne10_padded + i] = x[row*stride_row + i];
+    }
+}
+
+// second activation plane: the rounding error x - d1*q1 of the Q8_1 buffer vy1, quantized with the scale d1/200
+// (d1 is stored as a half, so the error can exceed d1/2 by ~3 %; 200 keeps it inside int8)
+static __global__ void quantize_q8_1_residual(
+    const float * GGML_CUDA_RESTRICT x, const void * GGML_CUDA_RESTRICT vy1, void * GGML_CUDA_RESTRICT vy2,
+    const int ne10, const int64_t stride_row, const int64_t ne10_padded) {
+    const int64_t i   = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.y;
+    if (i >= ne10_padded) {
+        return;
+    }
+    const int64_t ic  = row*ne10_padded + i;
+    const int     iqs = ic % QK8_1;
+    const block_q8_1 * y1 = (const block_q8_1 *) vy1 + ic/QK8_1;
+    block_q8_1       * y2 = (block_q8_1 *)       vy2 + ic/QK8_1;
+
+    const float xi = i < ne10 ? x[row*stride_row + i] : 0.0f;
+    const float d1 = __low2float(y1->ds);
+    const half  d2 = __float2half(d1/200.0f);
+    const float d2f = __half2float(d2);
+    const float r  = xi - d1*float(y1->qs[iqs]);
+    const float q  = d2f > 0.0f ? roundf(r/d2f) : 0.0f;
+    y2->qs[iqs] = (int8_t) fminf(fmaxf(q, -127.0f), 127.0f);
+    if (iqs == 0) {
+        y2->ds = make_half2(d2f, 0.0f);
     }
 }
 
@@ -833,11 +866,11 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_or_f<type>(vec_dot_q_cuda,
-                    vx, &y[j*stride_col_y + kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + i*stride_row_x + kbx, kqs);
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_or_f<type>(vec_dot_q_cuda,
-                            vgate, &y[j*stride_col_y + kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + i*stride_row_x + kbx, kqs);
                     }
                 }
             }
@@ -998,10 +1031,10 @@ static __global__ void mul_mat_vec_q_lanes(
     const int kqs = vdr * (lane % lanes_per_block);
     for (int kbx = lane / lanes_per_block; kbx < blocks_per_row_x; kbx += tpr / lanes_per_block) {
         const int kby = kbx * (qk/QK8_1);
-        tmp += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, kbx_offset + kbx, kqs);
+        tmp += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + kbx, kqs);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, kbx_offset + kbx, kqs);
+                tmp_gate += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + kbx, kqs);
             }
         }
     }
@@ -1181,10 +1214,10 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
+            tmp[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vx, &y[kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + i*stride_row_x + kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, kbx_offset + i*stride_row_x + kbx, kqs);
+                    tmp_gate[i] += vec_dot_q_or_f<type>(vec_dot_q_cuda, vgate, &y[kby], vy, fusion.y_f32, fusion.y_q2, kbx_offset + i*stride_row_x + kbx, kqs);
                 }
             }
         }
@@ -1820,11 +1853,18 @@ void ggml_cuda_mul_mat_vec_q(
 
     // float activations for NVFP4 and Q8_0 weights: a padded F32 copy in the layout of the Q8_1 buffer
     ggml_cuda_pool_alloc<float> src1_f32(ctx.pool());
+    ggml_cuda_pool_alloc<char>  src1_q2(ctx.pool());
     if (ggml_cuda_float_act() && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_Q8_0)) {
         const int64_t f11 = src1->nb[1] / ts_src1;
         const int64_t f12 = src1->nb[2] / ts_src1;
         const int64_t f13 = src1->nb[3] / ts_src1;
-        if (f12 == ne11*f11 && f13 == ne12*f12) {
+        if (f12 == ne11*f11 && f13 == ne12*f12 && ggml_cuda_float_act() == 2) {
+            const int64_t nrows = ne13*ne12*ne11;
+            src1_q2.alloc(nrows*ne10_padded * sizeof(block_q8_1)/QK8_1);
+            const dim3 block_nums((ne10_padded + 255)/256, nrows, 1);
+            quantize_q8_1_residual<<<block_nums, 256, 0, stream>>>(src1_d, src1_q8_1.get(), src1_q2.get(), ne10, f11, ne10_padded);
+            fusion_local.y_q2 = src1_q2.get();
+        } else if (f12 == ne11*f11 && f13 == ne12*f12) {
             const int64_t nrows = ne13*ne12*ne11;
             src1_f32.alloc(nrows*ne10_padded);
             const dim3 block_nums((ne10 + 255)/256, nrows, 1);

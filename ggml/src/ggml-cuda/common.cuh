@@ -3,9 +3,11 @@
 // GGML_CUDA_EXACT=1: no integer-activation kernels (MMQ / MMVQ / few-row MMQ); every matmul dequantizes the weights and
 // runs a float GEMM. Slow; for reference logits only (set GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 with it).
 #include <cstdlib>
-// float activations in the quantized mat-vec kernels (NVFP4, Q8_0): no 8-bit rounding of the activations
-static inline bool ggml_cuda_float_act() {
-    static const bool res = [] { const char * e = getenv("GGML_CUDA_FLOAT_ACT"); return e != nullptr && atoi(e) != 0; }();
+// precise activations in the quantized mat-vec kernels (NVFP4, Q8_0) instead of their 8-bit quantization:
+// GGML_CUDA_FLOAT_ACT=1: the F32 activations (slow float dot products)
+// GGML_CUDA_FLOAT_ACT=2: a second 8-bit plane with the quantized rounding error of the first (two integer dot products)
+static inline int ggml_cuda_float_act() {
+    static const int res = [] { const char * e = getenv("GGML_CUDA_FLOAT_ACT"); return e != nullptr ? atoi(e) : 0; }();
     return res;
 }
 
@@ -1532,6 +1534,8 @@ struct ggml_cuda_mm_fusion_args_device {
     // GGML_CUDA_FLOAT_ACT: the activations as F32 in the layout of the Q8_1 buffer (QK8_1 floats per block),
     // NVFP4 and Q8_0 weights then multiply the float activations instead of their 8-bit quantization
     const float * y_f32 = nullptr;
+    // a second Q8_1 buffer (same layout) that holds the rounding error of the first, quantized at 1/200 of its scale
+    const void * y_q2 = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {
