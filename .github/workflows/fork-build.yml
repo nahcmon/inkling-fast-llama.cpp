@@ -1,0 +1,72 @@
+name: Fork build (Windows, CUDA)
+
+# Builds what start.bat builds: llama-server with CUDA through build.bat, and checks that the launcher
+# scripts parse. The upstream llama.cpp workflows that cannot run in this fork are disabled in the
+# repository's Actions settings.
+on:
+  push:
+    branches: [inkling-fast2]
+    paths:
+      - 'ggml/**'
+      - 'src/**'
+      - 'common/**'
+      - 'include/**'
+      - 'tools/**'
+      - 'vendor/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'build.bat'
+      - 'start.bat'
+      - 'stop.bat'
+      - 'inkling-fast/*.ps1'
+      - '.github/workflows/fork-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launchers:
+    name: launcher scripts parse
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - name: Parse the PowerShell launchers (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem inkling-fast -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            Write-Host "$($_.Name): $($errors.Count) parse error(s)"
+            $errors | ForEach-Object { Write-Host "  line $($_.Extent.StartLineNumber): $($_.Message)" }
+            $bad += $errors.Count
+          }
+          foreach ($f in 'start.bat', 'stop.bat', 'build.bat') { if (-not (Test-Path $f)) { Write-Host "$f is missing"; $bad++ } }
+          if ($bad) { exit 1 }
+
+  windows-cuda:
+    name: build.bat (CUDA 13.5, RTX 30xx target)
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the CUDA Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.5'
+          cuda_arch: x64
+      - name: Install Ninja
+        run: choco install ninja -y
+      - name: Build
+        shell: cmd
+        run: call build.bat 86
+      - name: Check the result
+        shell: cmd
+        run: |
+          if not exist build-cuda\bin\llama-server.exe exit /b 1
+          dir build-cuda\bin\*.exe build-cuda\bin\*.dll

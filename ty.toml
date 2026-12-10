@@ -8,6 +8,7 @@ deprecated = "warn"
 [src]
 exclude = [
     "./tools/mtmd/legacy-models/**",
+    "./inkling-fast/**",   # research scripts of this fork (ctypes into ggml DLLs, Windows-only calls)
 ]
 
 [[overrides]]
